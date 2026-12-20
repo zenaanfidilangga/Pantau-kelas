@@ -75,9 +75,9 @@
 <body class="text-slate-800 antialiased min-h-screen">
 
   <!-- Toast Notifikasi -->
-  <div id="toast" class="fixed bottom-5 right-5 z-50 hidden transform transition-all duration-300">
+  <div id="toast" class="fixed bottom-5 right-5 z-50 hidden transform transition-all duration-300 max-w-sm">
     <div class="bg-slate-900 text-white px-4 py-3 rounded-2xl shadow-xl flex items-center gap-2.5 text-sm font-medium">
-      <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-400"></i>
+      <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-400 shrink-0"></i>
       <span id="toast-msg">Tersimpan</span>
     </div>
   </div>
@@ -104,9 +104,10 @@ let realtimeTimer = null;
 const state = {
   configured: !SUPABASE_URL.includes('PASTE_') && !SUPABASE_ANON_KEY.includes('PASTE_'),
   loading: true,
+  dbError: null,
   live: false,
   user: null, // { type: 'teacher' } atau { type: 'student', id: number }
-  activeTab: 'presensi', // teacher: presensi | matriks | pdf | kelola ; pj: tugas_saya | kelola_tugas
+  activeTab: 'presensi',
   selectedDate: getLocalDateStr(0),
   waFormat: 'ringkas', // ringkas | lengkap
   pdfOrientation: 'landscape', // landscape | portrait
@@ -124,6 +125,11 @@ const state = {
   tasks: [],
   submissions: [], // { task_id, student_id, status }
   attendance: [],  // { date, student_id, status, note }
+  logs: [],        // riwayat aktivitas kelas
+  logsTableReady: true,
+  lastSeenLogId: Number(localStorage.getItem('pantaukelas_last_seen_log') || 0),
+  soundEnabled: localStorage.getItem('pantaukelas_sound') !== 'off',
+  lastNotifiedLogId: 0,
 };
 
 // =========================================================================
@@ -168,7 +174,7 @@ function showToast(msg) {
   el.classList.remove('hidden');
   lucide.createIcons();
   clearTimeout(window._toastTimer);
-  window._toastTimer = setTimeout(() => el.classList.add('hidden'), 2600);
+  window._toastTimer = setTimeout(() => el.classList.add('hidden'), 3200);
 }
 
 function closeModal() {
@@ -196,7 +202,6 @@ async function initApp() {
 
   db = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
-  // Pulihkan sesi login dari localStorage
   try {
     const saved = JSON.parse(localStorage.getItem('pantaukelas_session'));
     if (saved) state.user = saved;
@@ -212,15 +217,19 @@ async function loadAllData(silent = false) {
     render();
   }
 
-  const [resSet, resSub, resStu, resTask, resSubm, resAtt] = await Promise.all([
+  const [resSet, resSub, resStu, resTask, resSubm, resAtt, resLogs] = await Promise.all([
     db.from('app_settings').select('*').eq('id', 1).maybeSingle(),
     db.from('subjects').select('*').order('sort_order', { ascending: true }).order('id', { ascending: true }),
     // URUTAN SISWA SELALU DIKUNCI OLEH NO_ABSEN (SESUAI INPUT)
     db.from('students').select('*').order('no_absen', { ascending: true }).order('id', { ascending: true }),
     db.from('tasks').select('*').order('created_at', { ascending: true }),
     db.from('task_submissions').select('*'),
-    db.from('attendance').select('*')
+    db.from('attendance').select('*'),
+    db.from('activity_logs').select('*').order('created_at', { ascending: false }).limit(50)
   ]);
+
+  const primaryError = resSub.error || resStu.error || resSet.error;
+  state.dbError = primaryError ? primaryError.message : null;
 
   if (resSet.data) state.settings = resSet.data;
   if (resSub.data) state.subjects = resSub.data;
@@ -228,7 +237,6 @@ async function loadAllData(silent = false) {
   if (resTask.data) {
     const prevIds = new Set(state.tasks.map(t => t.id));
     state.tasks = resTask.data;
-    // Otomatis centang tugas baru untuk PDF
     state.tasks.forEach(t => {
       if (!prevIds.has(t.id) || state.pdfSelectedTasks.size === 0) {
         state.pdfSelectedTasks.add(t.id);
@@ -238,7 +246,17 @@ async function loadAllData(silent = false) {
   if (resSubm.data) state.submissions = resSubm.data;
   if (resAtt.data) state.attendance = resAtt.data;
 
-  // Pastikan sesi siswa masih valid
+  if (resLogs.error) {
+    state.logsTableReady = false;
+  } else if (resLogs.data) {
+    state.logsTableReady = true;
+    state.logs = resLogs.data;
+    if (state.lastSeenLogId === 0 && state.logs.length > 0) {
+      state.lastSeenLogId = state.logs[0].id;
+      localStorage.setItem('pantaukelas_last_seen_log', String(state.lastSeenLogId));
+    }
+  }
+
   if (state.user && state.user.type === 'student') {
     const exists = state.students.find(s => s.id === state.user.id);
     if (!exists) {
@@ -257,6 +275,17 @@ async function loadAllData(silent = false) {
 
 function subscribeRealtime() {
   db.channel('pantaukelas-live')
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'activity_logs' }, (payload) => {
+      const log = payload.new;
+      if (!log || log.id === state.lastNotifiedLogId) return;
+      state.lastNotifiedLogId = log.id;
+
+      // Bunyikan notifikasi hanya untuk Wali Kelas & bukan dari aksi Wali Kelas sendiri
+      if (state.user?.type === 'teacher' && log.actor_role !== 'teacher') {
+        playNotifSound();
+        showToast('🔔 ' + log.message);
+      }
+    })
     .on('postgres_changes', { event: '*', schema: 'public' }, () => {
       clearTimeout(realtimeTimer);
       realtimeTimer = setTimeout(() => loadAllData(true), 250);
@@ -266,6 +295,145 @@ function subscribeRealtime() {
       const dot = document.getElementById('live-badge');
       if (dot) render();
     });
+}
+
+// =========================================================================
+// NOTIFIKASI SUARA (WEB AUDIO) & RIWAYAT AKTIVITAS
+// =========================================================================
+function playNotifSound() {
+  if (!state.soundEnabled) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    // Nada "Ting-Tong" lembut (C6 -> E6)
+    [1046.5, 1318.5].forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + i * 0.12);
+      gain.gain.setValueAtTime(0.001, now + i * 0.12);
+      gain.gain.exponentialRampToValueAtTime(0.22, now + i * 0.12 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.12 + 0.45);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + i * 0.12);
+      osc.stop(now + i * 0.12 + 0.46);
+    });
+  } catch (e) {}
+}
+
+function toggleSound() {
+  state.soundEnabled = !state.soundEnabled;
+  localStorage.setItem('pantaukelas_sound', state.soundEnabled ? 'on' : 'off');
+  if (state.soundEnabled) playNotifSound();
+  openNotifModal();
+}
+
+async function logActivity(actorName, actorRole, actionType, message) {
+  if (!state.logsTableReady) return;
+  await db.from('activity_logs').insert({
+    actor_name: actorName,
+    actor_role: actorRole,
+    action_type: actionType,
+    message
+  });
+}
+
+function getUnreadCount() {
+  return state.logs.filter(l => l.id > state.lastSeenLogId && l.actor_role !== 'teacher').length;
+}
+
+function formatLogTime(isoStr) {
+  const d = new Date(isoStr);
+  const now = new Date();
+  const diffMin = Math.floor((now - d) / 60000);
+  if (diffMin < 1) return 'Baru saja';
+  if (diffMin < 60) return `${diffMin} mnt lalu`;
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const sameDay = d.toDateString() === now.toDateString();
+  return sameDay ? `Hari ini, ${hh}:${mm}` : `${d.getDate()}/${d.getMonth() + 1} ${hh}:${mm}`;
+}
+
+async function clearAllLogs() {
+  if (!confirm('Bersihkan seluruh riwayat aktivitas?')) return;
+  await db.from('activity_logs').delete().neq('id', 0);
+  state.logs = [];
+  closeModal();
+  render();
+  showToast('Riwayat aktivitas dibersihkan');
+}
+
+function openNotifModal() {
+  if (state.logs.length > 0) {
+    state.lastSeenLogId = state.logs[0].id;
+    localStorage.setItem('pantaukelas_last_seen_log', String(state.lastSeenLogId));
+    render();
+  }
+
+  const iconMap = {
+    task_add: { icon: 'plus-circle', cls: 'bg-indigo-100 text-indigo-600' },
+    task_delete: { icon: 'trash-2', cls: 'bg-rose-100 text-rose-600' },
+    status_update: { icon: 'check-circle-2', cls: 'bg-emerald-100 text-emerald-600' },
+    pin_change: { icon: 'key-round', cls: 'bg-sky-100 text-sky-600' },
+  };
+
+  openModal(`
+    <div class="bg-white rounded-3xl max-w-md w-full max-h-[82vh] flex flex-col shadow-2xl overflow-hidden">
+      <div class="p-4 border-b border-slate-100 flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2.5">
+          <div class="w-9 h-9 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+            <i data-lucide="bell" class="w-5 h-5"></i>
+          </div>
+          <div>
+            <h3 class="font-extrabold text-slate-900 text-sm">Riwayat Aktivitas Kelas</h3>
+            <p class="text-[11px] text-slate-500">50 aktivitas terbaru secara real-time</p>
+          </div>
+        </div>
+        <button onclick="closeModal()" class="p-1.5 rounded-xl hover:bg-slate-100"><i data-lucide="x" class="w-5 h-5"></i></button>
+      </div>
+
+      <div class="px-4 py-2.5 bg-slate-50 border-b border-slate-100 flex items-center justify-between text-xs">
+        <button onclick="toggleSound()" class="flex items-center gap-1.5 font-bold ${state.soundEnabled ? 'text-emerald-700' : 'text-slate-400'}">
+          <i data-lucide="${state.soundEnabled ? 'volume-2' : 'volume-x'}" class="w-4 h-4"></i>
+          <span>${state.soundEnabled ? 'Suara Notifikasi: AKTIF' : 'Suara Notifikasi: MATI'}</span>
+        </button>
+        <div class="flex items-center gap-2">
+          <button onclick="playNotifSound()" class="px-2.5 py-1 rounded-lg bg-white border border-slate-200 font-bold text-indigo-600 hover:bg-indigo-50">Tes Suara</button>
+          ${state.logs.length > 0 ? `<button onclick="clearAllLogs()" class="text-rose-500 font-bold hover:underline">Bersihkan</button>` : ''}
+        </div>
+      </div>
+
+      <div class="overflow-y-auto divide-y divide-slate-100 flex-1">
+        ${!state.logsTableReady ? `
+          <div class="p-6 text-center text-xs text-amber-700 bg-amber-50">
+            Tabel <b>activity_logs</b> belum dibuat di Supabase. Jalankan skrip SQL tabel <code>activity_logs</code> terlebih dahulu agar riwayat aktif.
+          </div>
+        ` : state.logs.length === 0 ? `
+          <div class="p-8 text-center text-xs text-slate-400">
+            Belum ada aktivitas tercatat. Setiap input tugas PJ atau update status siswa akan muncul di sini.
+          </div>
+        ` : state.logs.map(l => {
+          const ic = iconMap[l.action_type] || { icon: 'bell', cls: 'bg-slate-100 text-slate-600' };
+          return `
+            <div class="p-3.5 flex items-start gap-3 hover:bg-slate-50/70">
+              <div class="w-8 h-8 rounded-xl ${ic.cls} flex items-center justify-center shrink-0 mt-0.5">
+                <i data-lucide="${ic.icon}" class="w-4 h-4"></i>
+              </div>
+              <div class="min-w-0 flex-1">
+                <p class="text-xs font-semibold text-slate-800 leading-snug">${esc(l.message)}</p>
+                <div class="flex items-center gap-2 mt-1 text-[10px] text-slate-400 font-semibold">
+                  <span>${formatLogTime(l.created_at)}</span>
+                  <span>•</span>
+                  <span class="uppercase">${l.actor_role === 'pj' ? 'PJ Mapel' : (l.actor_role === 'teacher' ? 'Wali Kelas' : 'Siswa')}</span>
+                </div>
+              </div>
+            </div>`;
+        }).join('')}
+      </div>
+    </div>
+  `);
 }
 
 // =========================================================================
@@ -299,12 +467,10 @@ async function toggleTaskStatus(taskId, studentId, isTeacherAction = false) {
     if (!verifyMode) {
       next = current === 'selesai' ? 'belum' : 'selesai';
     } else {
-      if (current === 'belum') next = 'selesai';
-      else if (current === 'klaim') next = 'selesai';
+      if (current === 'belum' || current === 'klaim') next = 'selesai';
       else next = 'belum';
     }
   } else {
-    // Aksi Siswa / PJ pada tugas sendiri
     if (!verifyMode) {
       next = current === 'selesai' ? 'belum' : 'selesai';
     } else {
@@ -316,7 +482,6 @@ async function toggleTaskStatus(taskId, studentId, isTeacherAction = false) {
     }
   }
 
-  // Optimistic update (langsung berubah di layar tanpa menunggu server)
   const idx = state.submissions.findIndex(x => x.task_id === taskId && x.student_id === studentId);
   if (idx >= 0) state.submissions[idx].status = next;
   else state.submissions.push({ task_id: taskId, student_id: studentId, status: next });
@@ -326,7 +491,16 @@ async function toggleTaskStatus(taskId, studentId, isTeacherAction = false) {
     { task_id: taskId, student_id: studentId, status: next, updated_at: new Date().toISOString() },
     { onConflict: 'task_id,student_id' }
   );
-  if (error) showToast('Gagal menyimpan status: ' + error.message);
+  if (error) {
+    showToast('Gagal menyimpan status: ' + error.message);
+  } else if (!isTeacherAction) {
+    const stu = state.students.find(s => s.id === studentId);
+    const t = state.tasks.find(x => x.id === taskId);
+    const labelStatus = next === 'selesai' ? 'Selesai' : (next === 'klaim' ? 'Klaim Selesai (menunggu verifikasi)' : 'Belum Dikerjakan');
+    if (stu && t) {
+      logActivity(stu.name, stu.role, 'status_update', `${stu.name} mengubah ${t.code} menjadi ${labelStatus}`);
+    }
+  }
 }
 
 async function cycleAttendance(studentId) {
@@ -336,7 +510,6 @@ async function cycleAttendance(studentId) {
   const nextStatus = order[(order.indexOf(cur.status) + 1) % order.length];
   const nextNote = nextStatus === 'H' ? '' : cur.note;
 
-  // Optimistic update
   const idx = state.attendance.findIndex(x => x.date === dateStr && x.student_id === studentId);
   if (idx >= 0) {
     state.attendance[idx].status = nextStatus;
@@ -392,7 +565,8 @@ async function addTaskSubmit(e) {
   }, 0) + 1;
   const code = `${sub.code}-${nextNum}`;
 
-  const creator = state.user.type === 'teacher'
+  const isTeacher = state.user.type === 'teacher';
+  const creator = isTeacher
     ? state.settings.teacher_name
     : (state.students.find(s => s.id === state.user.id)?.name || 'PJ Mapel');
 
@@ -405,15 +579,22 @@ async function addTaskSubmit(e) {
     return;
   }
   state.pdfSelectedTasks.add(data.id);
+  logActivity(creator, isTeacher ? 'teacher' : 'pj', 'task_add', `${creator} menambahkan tugas baru ${code}: "${title}"`);
   closeModal();
   showToast(`Tugas ${code} berhasil ditambahkan`);
   await loadAllData(true);
 }
 
 async function deleteTask(taskId) {
+  const t = state.tasks.find(x => x.id === taskId);
   if (!confirm('Hapus tugas ini beserta seluruh status pengerjaannya?')) return;
   await db.from('tasks').delete().eq('id', taskId);
   state.pdfSelectedTasks.delete(taskId);
+
+  const isTeacher = state.user?.type === 'teacher';
+  const actor = isTeacher ? state.settings.teacher_name : (state.students.find(s => s.id === state.user?.id)?.name || 'PJ Mapel');
+  if (t) logActivity(actor, isTeacher ? 'teacher' : 'pj', 'task_delete', `${actor} menghapus tugas ${t.code} (${t.title})`);
+
   closeModal();
   showToast('Tugas dihapus');
   await loadAllData(true);
@@ -538,6 +719,131 @@ async function saveClassSettings(e) {
 }
 
 // =========================================================================
+// CETAK KARTU LOGIN PIN SISWA (PDF GRID SIAP GUNTING - 8 KARTU / HALAMAN)
+// =========================================================================
+function exportLoginCardsPDF() {
+  if (state.students.length === 0) {
+    return showToast('Belum ada data siswa untuk dicetak kartunya');
+  }
+
+  const { jsPDF } = window.jspdf;
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+
+  const marginX = 12;
+  const marginY = 14;
+  const gapX = 6;
+  const gapY = 6;
+  const cardW = 90;
+  const cardH = 62;
+  const perPage = 8; // 2 kolom x 4 baris
+
+  const appUrl = window.location.protocol.startsWith('http')
+    ? window.location.host
+    : 'pantaukelas.vercel.app';
+
+  state.students.forEach((stu, idx) => {
+    if (idx > 0 && idx % perPage === 0) {
+      doc.addPage();
+    }
+
+    const pos = idx % perPage;
+    const col = pos % 2;
+    const row = Math.floor(pos / 2);
+    const x = marginX + col * (cardW + gapX);
+    const y = marginY + row * (cardH + gapY);
+
+    // Garis potong putus-putus luar
+    doc.setDrawColor(148, 163, 184);
+    doc.setLineWidth(0.35);
+    doc.setLineDashPattern([2, 1.5], 0);
+    doc.roundedRect(x, y, cardW, cardH, 3, 3, 'S');
+    doc.setLineDashPattern([], 0); // reset garis solid
+
+    // Header kartu warna indigo
+    doc.setFillColor(79, 70, 229);
+    doc.roundedRect(x + 1.5, y + 1.5, cardW - 3, 13, 2, 2, 'F');
+    doc.setTextColor(255, 255, 255);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.text('KARTU LOGIN PANTAUKELAS', x + 4.5, y + 7);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    doc.text(`${state.settings.class_name}  •  ${state.settings.teacher_name}`, x + 4.5, y + 11.8);
+
+    // Badge Peran di pojok kanan atas
+    const isPJ = stu.role === 'pj';
+    doc.setFillColor(isPJ ? 245 : 224, isPJ ? 158 : 231, isPJ ? 11 : 255);
+    doc.roundedRect(x + cardW - 22, y + 4.2, 18, 5.5, 1.5, 1.5, 'F');
+    doc.setTextColor(isPJ ? 255 : 49, isPJ ? 255 : 46, isPJ ? 255 : 129);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.5);
+    doc.text(isPJ ? 'PJ MAPEL' : 'SISWA', x + cardW - 13, y + 7.9, { align: 'center' });
+
+    // Identitas Siswa
+    doc.setTextColor(100, 116, 139);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7);
+    doc.text(`NO. ABSEN: ${stu.no_absen}`, x + 5, y + 20.5);
+
+    doc.setTextColor(15, 23, 42);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11);
+    const nameLines = doc.splitTextToSize(stu.name, cardW - 10);
+    doc.text(nameLines[0], x + 5, y + 26.5);
+
+    // Kotak PIN Besar
+    doc.setFillColor(248, 250, 252);
+    doc.setDrawColor(203, 213, 225);
+    doc.setLineWidth(0.3);
+    doc.roundedRect(x + 5, y + 30.5, cardW - 10, 15.5, 2, 2, 'FD');
+
+    doc.setTextColor(71, 85, 105);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7);
+    doc.text(stu.pin_changed ? 'PIN PRIBADI:' : 'PIN AWAL (4 ANGKA):', x + 9, y + 36.2);
+
+    doc.setTextColor(79, 70, 229);
+    doc.setFont('courier', 'bold');
+    doc.setFontSize(16);
+    doc.text(String(stu.pin).split('').join(' '), x + 9, y + 43.2);
+
+    // Tips di sisi kanan kotak PIN
+    doc.setTextColor(100, 116, 139);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.5);
+    const tipText = stu.pin_changed
+      ? 'Jaga kerahasiaan PIN\nagar teman lain tidak\nbisa mengubah tugasmu.'
+      : 'Saat login pertama,\nkamu akan diminta\nmembuat PIN rahasia.';
+    doc.text(tipText, x + 46, y + 35.2);
+
+    // Footer Link Web
+    doc.setTextColor(51, 65, 85);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7);
+    doc.text(`Buka Web: ${appUrl}`, x + 5, y + 52.5);
+
+    doc.setTextColor(148, 163, 184);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.5);
+    doc.text('Simpan kartu ini baik-baik. Jika lupa PIN, hubungi Wali Kelas.', x + 5, y + 57);
+  });
+
+  // Footer halaman
+  const totalPages = doc.internal.getNumberOfPages();
+  for (let p = 1; p <= totalPages; p++) {
+    doc.setPage(p);
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(7.5);
+    doc.setTextColor(148, 163, 184);
+    doc.text(`Kartu Login ${state.settings.class_name} — Gunting mengikuti garis putus-putus (Halaman ${p}/${totalPages})`, 105, 290, { align: 'center' });
+  }
+
+  const fname = `Kartu_Login_${state.settings.class_name.replace(/\s+/g, '_')}.pdf`;
+  doc.save(fname);
+  showToast(`Kartu Login (${state.students.length} siswa) siap dicetak!`);
+}
+
+// =========================================================================
 // LOGIN & GANTI PIN WAJIB SAAT LOGIN PERTAMA
 // =========================================================================
 function handleLogin(e) {
@@ -563,7 +869,6 @@ function handleLogin(e) {
     return;
   }
 
-  // Jika login pertama kali (pin_changed === false), wajib ganti PIN
   if (!stu.pin_changed) {
     openFirstPinModal(stu);
     return;
@@ -612,7 +917,11 @@ async function submitFirstPin(e, studentId) {
   if (error) return showToast('Gagal menyimpan PIN');
 
   const stu = state.students.find(s => s.id === studentId);
-  if (stu) { stu.pin = p1; stu.pin_changed = true; }
+  if (stu) {
+    stu.pin = p1;
+    stu.pin_changed = true;
+    logActivity(stu.name, stu.role, 'pin_change', `${stu.name} telah mengaktifkan PIN rahasia pribadinya`);
+  }
   closeModal();
   showToast('PIN rahasia berhasil disimpan!');
   completeStudentLogin(stu);
@@ -718,7 +1027,6 @@ function exportPDF() {
     return showToast('Belum ada data siswa untuk dicetak');
   }
 
-  // Header Banner Elegan
   doc.setFillColor(79, 70, 229);
   doc.rect(0, 0, pageW, 24, 'F');
   doc.setTextColor(255, 255, 255);
@@ -733,7 +1041,6 @@ function exportPDF() {
   doc.setFontSize(9);
   doc.text(`Periode: ${formatIndoDate(state.pdfStartDate, false)} s.d. ${formatIndoDate(state.pdfEndDate, false)}   |   Wali Kelas: ${state.settings.teacher_name}`, 12, 18);
 
-  // Bangun Header 2-Tingkat (Merged Mapel di atas, Kode Tugas di bawah)
   const headRow1 = [
     { content: 'No', rowSpan: 2, styles: { halign: 'center', valign: 'middle', fillColor: [30, 41, 59] } },
     { content: 'Nama Siswa', rowSpan: 2, styles: { halign: 'left', valign: 'middle', fillColor: [30, 41, 59] } },
@@ -806,7 +1113,6 @@ function exportPDF() {
   doc.setTextColor(71, 85, 105);
   doc.text('Keterangan Status:  [OK] = Selesai   |   [CEK] = Klaim Selesai (Menunggu Verifikasi)   |   [-] = Belum Dikerjakan', 12, y);
 
-  // Tabel Keterangan Kode Tugas
   if (selectedTasks.length > 0) {
     y += 5;
     doc.setFont('helvetica', 'bold');
@@ -833,7 +1139,6 @@ function exportPDF() {
     y += 8;
   }
 
-  // Catatan Apresiasi Wali Kelas
   if (state.pdfNote.trim()) {
     if (y > doc.internal.pageSize.getHeight() - 25) {
       doc.addPage();
@@ -883,7 +1188,10 @@ function exportCSV() {
 // MODAL TAMBAH & DETAIL TUGAS
 // =========================================================================
 function openAddTaskModal() {
-  const defaultDeadline = getLocalDateStr(7); // Default +7 hari (seminggu)
+  if (state.subjects.length === 0) {
+    return showToast('Daftar mata pelajaran masih kosong. Tambahkan di tab Kelola Kelas.');
+  }
+  const defaultDeadline = getLocalDateStr(7);
   openModal(`
     <div class="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl">
       <div class="flex items-center justify-between mb-4">
@@ -1020,6 +1328,12 @@ function renderLoginScreen() {
           <p class="text-sm font-semibold text-indigo-600 mt-1">${esc(state.settings.class_name)} • Sinergi Guru, Siswa & Orang Tua</p>
         </div>
 
+        ${state.dbError ? `
+          <div class="mb-4 p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-xs text-rose-700">
+            <b>Koneksi Supabase bermasalah:</b> ${esc(state.dbError)}
+          </div>
+        ` : ''}
+
         <div class="bg-white/95 backdrop-blur rounded-3xl p-6 shadow-xl shadow-slate-200/70 border border-white">
           <form onsubmit="handleLogin(event)" class="space-y-4">
             <div>
@@ -1068,6 +1382,8 @@ function renderTeacherDashboard() {
   else if (state.activeTab === 'pdf') body = renderTabPDF();
   else body = renderTabKelola();
 
+  const unread = getUnreadCount();
+
   return `
     <header class="sticky top-0 z-30 bg-white/90 backdrop-blur-md border-b border-slate-200/70">
       <div class="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
@@ -1087,12 +1403,22 @@ function renderTeacherDashboard() {
           </div>
         </div>
 
-        <div class="flex items-center gap-2.5">
+        <div class="flex items-center gap-2">
           <!-- Saklar Mode Verifikasi Guru -->
           <button onclick="toggleVerifyMode()" class="flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold transition ${state.settings.verify_mode ? 'bg-amber-50 border-amber-200 text-amber-800' : 'bg-emerald-50 border-emerald-200 text-emerald-800'}">
             <i data-lucide="${state.settings.verify_mode ? 'shield-alert' : 'heart-handshake'}" class="w-4 h-4"></i>
             <span class="hidden sm:inline">${state.settings.verify_mode ? 'Verifikasi: ON' : 'Mode Percaya: ON'}</span>
             <span class="sm:hidden">${state.settings.verify_mode ? 'Verif ON' : 'Percaya'}</span>
+          </button>
+
+          <!-- Ikon Lonceng Riwayat Aktivitas -->
+          <button onclick="openNotifModal()" class="relative p-2 rounded-xl bg-slate-100 hover:bg-indigo-50 hover:text-indigo-600 text-slate-600 transition" title="Riwayat Aktivitas">
+            <i data-lucide="bell" class="w-4 h-4"></i>
+            ${unread > 0 ? `
+              <span class="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-extrabold flex items-center justify-center shadow-sm animate-bounce">
+                ${unread > 9 ? '9+' : unread}
+              </span>
+            ` : ''}
           </button>
 
           <button onclick="logout()" class="p-2 rounded-xl bg-slate-100 hover:bg-rose-50 hover:text-rose-600 text-slate-600 transition" title="Keluar">
@@ -1113,6 +1439,12 @@ function renderTeacherDashboard() {
     </header>
 
     <main class="max-w-7xl w-full mx-auto px-4 py-5 flex-1">
+      ${state.dbError ? `
+        <div class="mb-4 p-4 rounded-2xl bg-rose-50 border border-rose-200 text-xs text-rose-700 flex items-center justify-between gap-3">
+          <span><b>Error Koneksi Supabase:</b> ${esc(state.dbError)} — Pastikan URL (.supabase.co), API Key, dan tabel SQL sudah benar.</span>
+          <button onclick="loadAllData(false)" class="px-3 py-1.5 rounded-lg bg-rose-600 text-white font-bold shrink-0">Coba Lagi</button>
+        </div>
+      ` : ''}
       ${body}
     </main>`;
 }
@@ -1145,7 +1477,6 @@ function renderTabPresensi() {
             class="px-3.5 py-2 rounded-xl border border-slate-200 font-bold text-sm bg-slate-50 outline-none focus:ring-2 focus:ring-indigo-500" />
         </div>
 
-        <!-- Ringkasan Cepat -->
         <div class="grid grid-cols-4 gap-2.5">
           <div class="bg-emerald-50 border border-emerald-100 rounded-2xl p-3 text-center">
             <div class="text-xl font-extrabold text-emerald-700">${cH}</div>
@@ -1165,7 +1496,6 @@ function renderTabPresensi() {
           </div>
         </div>
 
-        <!-- Daftar Siswa (Urut sesuai no_absen) -->
         <div class="bg-white rounded-3xl shadow-sm border border-slate-100 divide-y divide-slate-100 overflow-hidden">
           ${state.students.length === 0 ? `
             <div class="p-8 text-center text-sm text-slate-500">
@@ -1195,7 +1525,6 @@ function renderTabPresensi() {
         </div>
       </div>
 
-      <!-- Panel Kirim WA Harian -->
       <div class="space-y-4">
         <div class="bg-white rounded-3xl p-5 shadow-sm border border-slate-100 sticky top-32">
           <div class="flex items-center gap-2.5 mb-3">
@@ -1365,7 +1694,6 @@ function renderTabPDF() {
           </div>
         </div>
 
-        <!-- Seleksi Tugas yang Dilaporkan -->
         <div class="bg-white rounded-3xl p-5 shadow-sm border border-slate-100">
           <div class="flex items-center justify-between mb-3">
             <div>
@@ -1407,7 +1735,6 @@ function renderTabPDF() {
         </div>
       </div>
 
-      <!-- Panel Aksi Unduh -->
       <div>
         <div class="bg-gradient-to-br from-indigo-600 to-sky-600 rounded-3xl p-6 text-white shadow-xl shadow-indigo-200 sticky top-32">
           <div class="w-12 h-12 rounded-2xl bg-white/20 flex items-center justify-center mb-4">
@@ -1435,13 +1762,11 @@ function renderTabPDF() {
     </div>`;
 }
 
-// --- TAB 4: KELOLA KELAS (BULK ADD + PIN + MAPEL) ---
+// --- TAB 4: KELOLA KELAS (BULK ADD + KARTU LOGIN + PIN + MAPEL) ---
 function renderTabKelola() {
   return `
     <div class="grid lg:grid-cols-3 gap-5">
-      <!-- Kiri: Daftar Siswa & PIN -->
       <div class="lg:col-span-2 space-y-5">
-        <!-- Tambah Siswa Massal -->
         <div class="bg-white rounded-3xl p-5 shadow-sm border border-slate-100">
           <h3 class="font-extrabold text-slate-900">Tambah Siswa Massal (Urutan Otomatis Terkunci)</h3>
           <p class="text-xs text-slate-500 mt-0.5">Tempel daftar nama siswa (1 nama per baris). Nomor absen & PIN awal akan dibuat otomatis mengikuti urutan input Anda.</p>
@@ -1454,13 +1779,16 @@ function renderTabKelola() {
           </form>
         </div>
 
-        <!-- Tabel Manajemen Siswa & PIN -->
         <div class="bg-white rounded-3xl shadow-sm border border-slate-100 overflow-hidden">
-          <div class="p-4 border-b border-slate-100 flex items-center justify-between">
+          <div class="p-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
             <div>
               <h3 class="font-extrabold text-slate-900 text-sm">Daftar Siswa & PIN Rahasia (${state.students.length})</h3>
               <p class="text-xs text-slate-500">Wali Kelas tetap bisa melihat atau mereset PIN yang sudah diganti siswa</p>
             </div>
+            <button onclick="exportLoginCardsPDF()" ${state.students.length === 0 ? 'disabled' : ''}
+              class="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-bold text-xs shadow-sm flex items-center gap-1.5 transition">
+              <i data-lucide="id-card" class="w-4 h-4"></i> Cetak Kartu Login (PDF)
+            </button>
           </div>
           <div class="overflow-x-auto">
             <table class="w-full text-xs">
@@ -1474,7 +1802,9 @@ function renderTabKelola() {
                 </tr>
               </thead>
               <tbody class="divide-y divide-slate-100">
-                ${state.students.map((s, idx) => {
+                ${state.students.length === 0 ? `
+                  <tr><td colspan="5" class="p-6 text-center text-slate-400">Belum ada siswa terdaftar.</td></tr>
+                ` : state.students.map((s, idx) => {
                   const showPin = state.revealedPins.has(s.id);
                   return `
                     <tr class="hover:bg-slate-50/70">
@@ -1510,7 +1840,6 @@ function renderTabKelola() {
         </div>
       </div>
 
-      <!-- Kanan: Pengaturan Kelas & Mata Pelajaran -->
       <div class="space-y-5">
         <div class="bg-white rounded-3xl p-5 shadow-sm border border-slate-100">
           <h3 class="font-extrabold text-slate-900 text-sm mb-3">Identitas Kelas & PIN Guru</h3>
@@ -1548,8 +1877,8 @@ function renderTabKelola() {
           <form onsubmit="addSubject(event)" class="space-y-2 pt-3 border-t border-slate-100">
             <div class="text-[11px] font-bold text-slate-500 uppercase">Tambah Mapel Baru</div>
             <div class="flex gap-2">
-              <input name="code" placeholder="Singkatan (TIK)" required class="w-28 px-2.5 py-2 rounded-xl border border-slate-200 text-xs font-bold uppercase" />
-              <input type="color" name="color" value="#6366f1" class="w-10 h-9 rounded-xl border border-slate-200 cursor-pointer p-0.5" />
+              <input name="code" placeholder="Singkatan (INF)" required class="w-28 px-2.5 py-2 rounded-xl border border-slate-200 text-xs font-bold uppercase" />
+              <input type="color" name="color" value="#0284c7" class="w-10 h-9 rounded-xl border border-slate-200 cursor-pointer p-0.5" />
             </div>
             <input name="name" placeholder="Nama lengkap mata pelajaran" required class="w-full px-2.5 py-2 rounded-xl border border-slate-200 text-xs" />
             <button type="submit" class="w-full py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold text-xs">+ Tambah Mapel</button>
@@ -1591,7 +1920,6 @@ function renderStudentDashboard() {
     </header>
 
     <main class="max-w-3xl w-full mx-auto px-4 py-5 space-y-5 flex-1">
-      <!-- Kartu Progres Ceria -->
       <div class="bg-gradient-to-r from-indigo-600 via-indigo-500 to-sky-500 rounded-3xl p-5 text-white shadow-xl shadow-indigo-200/70">
         <div class="flex items-center justify-between">
           <div>
@@ -1606,7 +1934,6 @@ function renderStudentDashboard() {
         </div>
       </div>
 
-      <!-- Tombol Khusus PJ Mapel -->
       ${isPJ ? `
         <div class="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-center justify-between gap-3">
           <div class="flex items-center gap-3">
@@ -1624,7 +1951,6 @@ function renderStudentDashboard() {
         </div>
       ` : ''}
 
-      <!-- Daftar Tugas Personal -->
       <div class="space-y-3">
         <div class="flex items-center justify-between">
           <h3 class="font-extrabold text-slate-900">Daftar Tugas Kelas</h3>
